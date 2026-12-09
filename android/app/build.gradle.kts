@@ -8,7 +8,8 @@ plugins {
 
 android {
     namespace = "com.alkawlani.silent_tracker"
-    compileSdk = 37
+    compileSdk = 36
+    
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

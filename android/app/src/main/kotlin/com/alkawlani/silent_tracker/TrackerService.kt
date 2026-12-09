@@ -12,6 +12,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -23,9 +25,11 @@ import android.telephony.SmsManager
 import android.telephony.TelephonyManager
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
-import com.google.android.gms.tasks.CancellationTokenSource
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -33,6 +37,7 @@ import java.util.Locale
 class TrackerService : Service() {
 
     private val CHANNEL_ID = "SilentTrackerChannel"
+    private var locationDelivered = false
 
     private fun logEvent(message: String) {
         val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
@@ -40,12 +45,12 @@ class TrackerService : Service() {
         val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val newEntry = "[$time] $message"
         val updatedLogs = if (existingLogs.isEmpty()) newEntry else "$newEntry\n$existingLogs"
-        // الاحتفاظ بآخر 30 سطراً فقط
-        val trimmedLogs = updatedLogs.lines().take(30).joinToString("\n")
+        val trimmedLogs = updatedLogs.lines().take(35).joinToString("\n")
         prefs.edit().putString("flutter.debug_logs", trimmedLogs).apply()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        locationDelivered = false
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("خدمة النظام نشطة")
@@ -82,52 +87,88 @@ class TrackerService : Service() {
     private fun executeTrackingSequence(replyToNumber: String) {
         enableGpsSilently()
 
-        val fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
-        val cancellationToken = CancellationTokenSource()
+        val locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val isGpsOn = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+        val isNetOn = locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        logEvent("حالة المزودات: GPS=${if (isGpsOn) "مفعل" else "مغلق"}, Network=${if (isNetOn) "مفعل" else "مغلق"}")
 
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+            ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            logEvent("خطأ صلاحيات: صلاحية الموقع غير ممنوحة!")
+            if (replyToNumber.isNotEmpty()) triggerFallbackPlan(replyToNumber) else stopSelf()
+            return
+        }
+
+        val fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
+
+        // طلب تحديثات نشطة لمدة 12 ثانية تجمع بين الأقمار الصناعية والأبراج والواي فاي
+        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 2000L)
+            .setMinUpdateIntervalMillis(1000L)
+            .setMaxUpdates(5)
+            .build()
+
+        val locationCallback = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                val loc = result.lastLocation
+                if (loc != null && !locationDelivered) {
+                    locationDelivered = true
+                    fusedLocationClient.removeLocationUpdates(this)
+                    handleFoundLocation(loc, replyToNumber, false)
+                }
+            }
+        }
+
+        logEvent("جاري البحث النشط عن الموقع (GPS + أبراج الشبكة)...")
+        fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper())
+
+        // مهلة 12 ثانية: إذا لم يصل موقع حي (بسبب سقف خرساني كثيف)، نلجأ لآخر موقع مخزن في النظام
         Handler(Looper.getMainLooper()).postDelayed({
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-                logEvent("جاري طلب إحداثيات GPS...")
-                fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cancellationToken.token)
-                    .addOnSuccessListener { location ->
-                        if (location != null) {
-                            val battery = getBatteryLevel()
-                            val mapLink = "https://maps.google.com/?q=${location.latitude},${location.longitude}"
-                            val message = "الموقع: $mapLink\nالبطارية: $battery%"
-                            logEvent("نجاح GPS: ${location.latitude}, ${location.longitude} (بطارية $battery%)")
-                            if (replyToNumber.isNotEmpty()) {
-                                sendSmsWithFallback(replyToNumber, message)
-                            } else {
-                                stopSelf()
-                            }
+            if (!locationDelivered) {
+                fusedLocationClient.removeLocationUpdates(locationCallback)
+                logEvent("انتهت مهلة البحث الحي (12 ثانية). فحص الذاكرة المؤقتة...")
+
+                fusedLocationClient.lastLocation.addOnSuccessListener { lastLoc ->
+                    if (!locationDelivered) {
+                        locationDelivered = true
+                        if (lastLoc != null) {
+                            handleFoundLocation(lastLoc, replyToNumber, true)
                         } else {
-                            logEvent("فشل GPS المباشر (null)، محاولة جلب آخر موقع مخزن...")
-                            fusedLocationClient.lastLocation.addOnSuccessListener { lastLoc ->
+                            // محاولة أخيرة عبر LocationManager التقليدي
+                            val fallbackLoc = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                                ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                            if (fallbackLoc != null) {
+                                handleFoundLocation(fallbackLoc, replyToNumber, true)
+                            } else {
                                 val battery = getBatteryLevel()
-                                if (lastLoc != null) {
-                                    val msg = "آخر موقع مسجل: https://maps.google.com/?q=${lastLoc.latitude},${lastLoc.longitude}\nالبطارية: $battery%"
-                                    logEvent("تم جلب آخر موقع مخزن: ${lastLoc.latitude}, ${lastLoc.longitude}")
-                                    if (replyToNumber.isNotEmpty()) sendSmsWithFallback(replyToNumber, msg) else stopSelf()
-                                } else {
-                                    logEvent("خطأ: لا يوجد أي موقع مخزن في ذاكرة النظام.")
-                                    val msg = "الهاتف متصل بالشبكة لكن تعذر التقاط GPS. البطارية: $battery%"
-                                    if (replyToNumber.isNotEmpty()) sendSmsWithFallback(replyToNumber, msg) else stopSelf()
-                                }
-                            }.addOnFailureListener { e ->
-                                logEvent("خطأ في lastLocation: ${e.message}")
-                                if (replyToNumber.isNotEmpty()) triggerFallbackPlan(replyToNumber) else stopSelf()
+                                logEvent("فشل: لا يوجد أي موقع متاح حالياً أو مخزن في النظام.")
+                                val msg = "الهاتف متصل بالشبكة لكن تعذر التقاط الموقع داخل المبنى. البطارية: $battery%"
+                                if (replyToNumber.isNotEmpty()) sendSmsWithFallback(replyToNumber, msg) else stopSelf()
                             }
                         }
                     }
-                    .addOnFailureListener { e ->
-                        logEvent("خطأ فادح في GPS: ${e.message}")
+                }.addOnFailureListener { e ->
+                    if (!locationDelivered) {
+                        locationDelivered = true
+                        logEvent("خطأ في قراءة الذاكرة المؤقتة: ${e.message}")
                         if (replyToNumber.isNotEmpty()) triggerFallbackPlan(replyToNumber) else stopSelf()
                     }
-            } else {
-                logEvent("خطأ صلاحيات: صلاحية ACCESS_FINE_LOCATION غير ممنوحة!")
-                if (replyToNumber.isNotEmpty()) triggerFallbackPlan(replyToNumber) else stopSelf()
+                }
             }
-        }, 4000)
+        }, 12000)
+    }
+
+    private fun handleFoundLocation(location: Location, replyToNumber: String, isCached: Boolean) {
+        val battery = getBatteryLevel()
+        val label = if (isCached) "آخر موقع مخزن" else "الموقع الحالي"
+        val mapLink = "https://maps.google.com/?q=${location.latitude},${location.longitude}"
+        val message = "$label: $mapLink\nالدقة: ${location.accuracy.toInt()}م | البطارية: $battery%"
+
+        logEvent("نجاح ($label): ${location.latitude}, ${location.longitude} (دقة ${location.accuracy.toInt()}م)")
+        if (replyToNumber.isNotEmpty()) {
+            sendSmsWithFallback(replyToNumber, message)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun sendSmsWithFallback(phoneNumber: String, message: String) {
@@ -190,7 +231,7 @@ class TrackerService : Service() {
             val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             if (!wifiManager.isWifiEnabled) {
                 @Suppress("DEPRECATION")
-                val enabled = wifiManager.isWifiEnabled = true
+                val enabled = wifiManager.setWifiEnabled(true)
                 logEvent("تشغيل الواي فاي تلقائياً: ${if (enabled) "تم الطلب" else "حظره النظام (أندرويد 10+)"}")
             } else {
                 logEvent("الواي فاي مفعل مسبقاً.")
@@ -199,10 +240,11 @@ class TrackerService : Service() {
             logEvent("خطأ في تشغيل الواي فاي: ${e.message}")
         }
 
-        // 2. تنفيذ كود USSD
+        // 2. تنفيذ كود USSD بعد تنظيف الرقم ليصبح 9 أرقام تبدأ بـ 7
         val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        val ussdTemplate = prefs.getString("flutter.ussd_template", "*123*{NUMBER}#") ?: "*123*{NUMBER}#"
-        val cleanNumber = phoneNumber.replace("+967", "").replace("00967", "").trim()
+        val ussdTemplate = prefs.getString("flutter.ussd_template", "*555*{NUMBER}#") ?: "*555*{NUMBER}#"
+        val digitsOnly = phoneNumber.filter { it.isDigit() }
+        val cleanNumber = if (digitsOnly.length >= 9) digitsOnly.takeLast(9) else digitsOnly
         val ussdCode = ussdTemplate.replace("{NUMBER}", cleanNumber)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
