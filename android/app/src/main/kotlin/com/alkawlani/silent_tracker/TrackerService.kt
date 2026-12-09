@@ -26,10 +26,24 @@ import androidx.core.app.NotificationCompat
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class TrackerService : Service() {
 
     private val CHANNEL_ID = "SilentTrackerChannel"
+
+    private fun logEvent(message: String) {
+        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val existingLogs = prefs.getString("flutter.debug_logs", "") ?: ""
+        val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val newEntry = "[$time] $message"
+        val updatedLogs = if (existingLogs.isEmpty()) newEntry else "$newEntry\n$existingLogs"
+        // الاحتفاظ بآخر 30 سطراً فقط
+        val trimmedLogs = updatedLogs.lines().take(30).joinToString("\n")
+        prefs.edit().putString("flutter.debug_logs", trimmedLogs).apply()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createNotificationChannel()
@@ -43,9 +57,21 @@ class TrackerService : Service() {
         startForeground(101, notification)
 
         val sender = intent?.getStringExtra("sender") ?: ""
-        if (sender.isNotEmpty()) {
+        val isTest = intent?.getBooleanExtra("is_test", false) ?: false
+
+        if (isTest) {
+            logEvent("--- بدء اختبار يدوي للتتبع ---")
+            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val testTarget = prefs.getString("flutter.trusted_number", "") ?: ""
+            if (testTarget.isEmpty()) {
+                logEvent("تنبيه: لم يتم تحديد رقم موثوق، سيتم اختبار GPS فقط.")
+            }
+            executeTrackingSequence(testTarget)
+        } else if (sender.isNotEmpty()) {
+            logEvent("تم استلام أمر استغاثة من: $sender")
             executeTrackingSequence(sender)
         } else {
+            logEvent("خطأ: تم تشغيل الخدمة بدون رقم مُرسِل.")
             stopSelf()
         }
 
@@ -54,45 +80,58 @@ class TrackerService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun executeTrackingSequence(replyToNumber: String) {
-        // 1. محاولة تفعيل الـ GPS تلقائياً (يعمل إذا تم منح WRITE_SECURE_SETTINGS عبر ADB)
         enableGpsSilently()
 
         val fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         val cancellationToken = CancellationTokenSource()
 
-        // انتظار 4 ثوانٍ لضمان استقرار شريحة الـ GPS بعد تشغيلها
         Handler(Looper.getMainLooper()).postDelayed({
             if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                logEvent("جاري طلب إحداثيات GPS...")
                 fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cancellationToken.token)
                     .addOnSuccessListener { location ->
                         if (location != null) {
                             val battery = getBatteryLevel()
                             val mapLink = "https://maps.google.com/?q=${location.latitude},${location.longitude}"
                             val message = "الموقع: $mapLink\nالبطارية: $battery%"
-                            sendSmsWithFallback(replyToNumber, message)
+                            logEvent("نجاح GPS: ${location.latitude}, ${location.longitude} (بطارية $battery%)")
+                            if (replyToNumber.isNotEmpty()) {
+                                sendSmsWithFallback(replyToNumber, message)
+                            } else {
+                                stopSelf()
+                            }
                         } else {
-                            // إذا تعذر التقاط إشارة GPS جديدة، نأخذ آخر موقع معروف
+                            logEvent("فشل GPS المباشر (null)، محاولة جلب آخر موقع مخزن...")
                             fusedLocationClient.lastLocation.addOnSuccessListener { lastLoc ->
                                 val battery = getBatteryLevel()
-                                val msg = if (lastLoc != null) {
-                                    "آخر موقع مسجل: https://maps.google.com/?q=${lastLoc.latitude},${lastLoc.longitude}\nالبطارية: $battery%"
+                                if (lastLoc != null) {
+                                    val msg = "آخر موقع مسجل: https://maps.google.com/?q=${lastLoc.latitude},${lastLoc.longitude}\nالبطارية: $battery%"
+                                    logEvent("تم جلب آخر موقع مخزن: ${lastLoc.latitude}, ${lastLoc.longitude}")
+                                    if (replyToNumber.isNotEmpty()) sendSmsWithFallback(replyToNumber, msg) else stopSelf()
                                 } else {
-                                    "الهاتف متصل بالشبكة لكن تعذر التقاط GPS. البطارية: $battery%"
+                                    logEvent("خطأ: لا يوجد أي موقع مخزن في ذاكرة النظام.")
+                                    val msg = "الهاتف متصل بالشبكة لكن تعذر التقاط GPS. البطارية: $battery%"
+                                    if (replyToNumber.isNotEmpty()) sendSmsWithFallback(replyToNumber, msg) else stopSelf()
                                 }
-                                sendSmsWithFallback(replyToNumber, msg)
+                            }.addOnFailureListener { e ->
+                                logEvent("خطأ في lastLocation: ${e.message}")
+                                if (replyToNumber.isNotEmpty()) triggerFallbackPlan(replyToNumber) else stopSelf()
                             }
                         }
                     }
-                    .addOnFailureListener {
-                        triggerFallbackPlan(replyToNumber)
+                    .addOnFailureListener { e ->
+                        logEvent("خطأ فادح في GPS: ${e.message}")
+                        if (replyToNumber.isNotEmpty()) triggerFallbackPlan(replyToNumber) else stopSelf()
                     }
             } else {
-                triggerFallbackPlan(replyToNumber)
+                logEvent("خطأ صلاحيات: صلاحية ACCESS_FINE_LOCATION غير ممنوحة!")
+                if (replyToNumber.isNotEmpty()) triggerFallbackPlan(replyToNumber) else stopSelf()
             }
         }, 4000)
     }
 
     private fun sendSmsWithFallback(phoneNumber: String, message: String) {
+        logEvent("محاولة إرسال SMS إلى $phoneNumber...")
         val SENT_ACTION = "SMS_SENT_ACTION"
 
         val sentReceiver = object : BroadcastReceiver() {
@@ -102,10 +141,17 @@ class TrackerService : Service() {
                 } catch (_: Exception) {}
 
                 if (resultCode == Activity.RESULT_OK) {
-                    // تم إرسال SMS بنجاح (يوجد رصيد)
+                    logEvent("نجاح: تم إرسال رسالة SMS بالموقع بنجاح.")
                     stopSelf()
                 } else {
-                    // فشل إرسال SMS (غالباً الرصيد صفر) -> الانتقال فوراً للخطة البديلة (USSD + Wi-Fi)
+                    val reason = when (resultCode) {
+                        SmsManager.RESULT_ERROR_GENERIC_FAILURE -> "فشل عام (غالباً لا يوجد رصيد)"
+                        SmsManager.RESULT_ERROR_NO_SERVICE -> "لا توجد تغطية شبكة"
+                        SmsManager.RESULT_ERROR_NULL_PDU -> "خطأ PDU"
+                        SmsManager.RESULT_ERROR_RADIO_OFF -> "وضع الطيران مفعل"
+                        else -> "رمز الخطأ: $resultCode"
+                    }
+                    logEvent("فشل إرسال SMS ($reason). التحويل للخطة البديلة...")
                     triggerFallbackPlan(phoneNumber)
                 }
             }
@@ -131,6 +177,7 @@ class TrackerService : Service() {
             }
             smsManager.sendTextMessage(phoneNumber, null, message, sentPI, null)
         } catch (e: Exception) {
+            logEvent("استثناء عند إرسال SMS: ${e.message}")
             try { unregisterReceiver(sentReceiver) } catch (_: Exception) {}
             triggerFallbackPlan(phoneNumber)
         }
@@ -138,36 +185,43 @@ class TrackerService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun triggerFallbackPlan(phoneNumber: String) {
-        // أ) تشغيل الواي فاي للبحث عن أي شبكة محفوظة أو مفتوحة
+        // 1. محاولة تشغيل الواي فاي
         try {
             val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             if (!wifiManager.isWifiEnabled) {
                 @Suppress("DEPRECATION")
-                wifiManager.isWifiEnabled = true
+                val enabled = wifiManager.isWifiEnabled = true
+                logEvent("تشغيل الواي فاي تلقائياً: ${if (enabled) "تم الطلب" else "حظره النظام (أندرويد 10+)"}")
+            } else {
+                logEvent("الواي فاي مفعل مسبقاً.")
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            logEvent("خطأ في تشغيل الواي فاي: ${e.message}")
+        }
 
-        // ب) تنفيذ كود USSD "كلمني" المجاني في يمن موبايل لإعلامك أن الهاتف حي ومتصل بالشبكة
+        // 2. تنفيذ كود USSD
         val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         val ussdTemplate = prefs.getString("flutter.ussd_template", "*123*{NUMBER}#") ?: "*123*{NUMBER}#"
-        
-        // تنظيف الرقم ليصبح محلياً (9 أرقام تبدأ بـ 7)
         val cleanNumber = phoneNumber.replace("+967", "").replace("00967", "").trim()
         val ussdCode = ussdTemplate.replace("{NUMBER}", cleanNumber)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             ActivityCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
-            
+
+            logEvent("جاري طلب كود USSD: $ussdCode")
             val telephonyManager = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
             telephonyManager.sendUssdRequest(ussdCode, object : TelephonyManager.UssdResponseCallback() {
                 override fun onReceiveUssdResponse(telephonyManager: TelephonyManager, request: String, response: CharSequence) {
+                    logEvent("نجاح USSD - رد الشبكة: $response")
                     stopSelf()
                 }
                 override fun onReceiveUssdResponseFailed(telephonyManager: TelephonyManager, request: String, failureCode: Int) {
+                    logEvent("فشل USSD - رمز الخطأ: $failureCode")
                     stopSelf()
                 }
             }, Handler(Looper.getMainLooper()))
         } else {
+            logEvent("خطأ صلاحيات: صلاحية CALL_PHONE غير ممنوحة لتنفيذ USSD!")
             stopSelf()
         }
     }
@@ -179,8 +233,11 @@ class TrackerService : Service() {
                 Settings.Secure.LOCATION_MODE,
                 Settings.Secure.LOCATION_MODE_HIGH_ACCURACY
             )
-        } catch (_: Exception) {
-            // يتطلب تفعيل WRITE_SECURE_SETTINGS عبر ADB
+            logEvent("تم تفعيل GPS عبر صلاحية النظام.")
+        } catch (e: SecurityException) {
+            logEvent("تنبيه: تعذر تشغيل GPS تلقائياً (صلاحية ADB غير مفعلة).")
+        } catch (e: Exception) {
+            logEvent("خطأ غير متوقع في GPS: ${e.message}")
         }
     }
 
